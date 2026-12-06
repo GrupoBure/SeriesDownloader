@@ -162,7 +162,67 @@ try {
         $reader = New-Object IO.StreamReader($ctx.Request.InputStream)
         $data = ConvertFrom-Json -InputObject $reader.ReadToEnd()
         $uri = $null
-        if (-not [Uri]::TryCreate([string]$data.url,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.Host -ne 'suikora.com' -or $uri.AbsolutePath -notmatch '^/es/drama/[a-z0-9-]+(/\d+)?/?$') { Reply $ctx 400 @{error='Solo se admiten enlaces públicos de series de Suikora'}; continue }
+        if (-not [Uri]::TryCreate([string]$data.url,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.Host -ne 'suikora.com' -or $uri.AbsolutePath -notmatch '^/(es|en)/drama/[a-z0-9-]+(/\d+)?/?) { Reply $ctx 400 @{error='Solo se admiten enlaces públicos de series de Suikora'}; continue }
+        $page = $uri.GetLeftPart([UriPartial]::Path).TrimEnd('/')
+        if ($page -notmatch '/\d+$') { $page += '/1' }
+        $response = Invoke-WebRequest -Uri $page -UseBasicParsing -TimeoutSec 25
+        $html = $response.Content.Replace('\"','"')
+        $pattern = '"number":(\d+),"servers":\[\{[\s\S]*?"url":"([^"]+)","hash":"([A-Za-z0-9_-]+)","subtitleUrl":(null|"([^"]+)")'
+        $matches = [regex]::Matches($html,$pattern)
+        $items = New-Object System.Collections.ArrayList
+        $seen = @{}
+        foreach ($match in $matches) {
+          $n = [int]$match.Groups[1].Value
+          if ($seen.ContainsKey($n)) { continue }
+          $seen[$n] = $true
+          $original = $match.Groups[2].Value.Replace('\/','/')
+          $originalUri = $null
+          if (-not [Uri]::TryCreate($original,[UriKind]::Absolute,[ref]$originalUri)) { continue }
+          $source = 'https://suikora.com/s/'+$match.Groups[3].Value+'/index.m3u8?full=1'
+          if ($originalUri.Scheme -eq 'https' -and $originalUri.AbsolutePath -match '\.m3u8$' -and $originalUri.Host -match '(^|\.)(wolftv\.online|mydramawave\.com|crazymaplestudios\.com)$') { $source = $original }
+          if ($originalUri.Host -eq 'cdn.narto-drama.com' -and $originalUri.AbsolutePath -match '\.mp4$' -and $originalUri.Scheme -eq 'https') { $source = $original }
+          $subtitle = ''
+          if ($match.Groups[5].Success) { $subtitle = 'https://suikora.com' + $match.Groups[5].Value }
+          [void]$items.Add(@{number=$n;url=$source;sub=$subtitle})
+        }
+        if ($items.Count -eq 0) { Reply $ctx 422 @{error='No encontramos capítulos en esta página'}; continue }
+        $totalMatch = [regex]::Match($html,'"totalEpisodes":(\d+)')
+        $total = $(if ($totalMatch.Success) {[int]$totalMatch.Groups[1].Value} else {$items.Count})
+        Reply $ctx 200 @{items=@($items.ToArray());total=$total}
+      } elseif ($path -eq '/queue' -and $ctx.Request.HttpMethod -eq 'POST') {
+        if ($ctx.Request.ContentLength64 -gt 250000) { Reply $ctx 413 @{error='Solicitud demasiado grande'}; continue }
+        $reader = New-Object IO.StreamReader($ctx.Request.InputStream)
+        $raw = $reader.ReadToEnd()
+        $data = ConvertFrom-Json -InputObject $raw
+        $new = @($data.items)
+        if ($new.Count -lt 1 -or $new.Count -gt 200) { Reply $ctx 400 @{error='Cantidad inválida de capítulos'}; continue }
+        $valid = $true
+        foreach ($item in $new) {
+          $uri = $null
+          $subtitleUri = $null
+          if (-not [Uri]::TryCreate([string]$item.url,[UriKind]::Absolute,[ref]$uri) -or $uri.Scheme -ne 'https' -or (($uri.Host -notin @('suikora.com','www.suikora.com','masdramas.com') -and $uri.Host -notmatch '(^|\.)(wolftv\.online|mydramawave\.com|hotplot\.vip|crazymaplestudios\.com)$') -and $uri.Host -ne 'cdn.narto-drama.com') -or (($uri.Host -eq 'cdn.narto-drama.com' -and $uri.AbsolutePath -notmatch '\.mp4$') -or ($uri.Host -ne 'cdn.narto-drama.com' -and $uri.AbsolutePath -notmatch '\.m3u8$')) -or [int]$item.number -lt 1 -or [int]$item.number -gt 999 -or [string]$item.series -notmatch '^[a-z0-9-]{1,80}$') { $valid=$false; break }
+          if ($item.sub -and (-not [Uri]::TryCreate([string]$item.sub,[UriKind]::Absolute,[ref]$subtitleUri) -or $subtitleUri.Scheme -ne 'https' -or $subtitleUri.Host -ne 'suikora.com' -or $subtitleUri.AbsolutePath -notmatch '^/s/[A-Za-z0-9_-]+/sub$')) { $valid=$false; break }
+        }
+        if (-not $valid) { Reply $ctx 400 @{error='Solo se permiten listas HLS HTTPS de Suikora'}; continue }
+        foreach ($item in $new) { [void]$queue.Add(@{number=[int]$item.number;url=[string]$item.url;series=[string]$item.series;sub=[string]$item.sub;embed=[bool]$item.embed}) }
+        Advance
+        Reply $ctx 200 @{accepted=$new.Count; pending=$queue.Count}
+      } elseif ($path -eq '/cancel' -and $ctx.Request.HttpMethod -eq 'POST') {
+        $queue.Clear()
+        if ($null -ne $process) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue; $process.Dispose(); $process=$null; $current=$null }
+        Reply $ctx 200 @{cancelled=$true}
+      } else { Reply $ctx 404 @{error='Ruta no encontrada'} }
+    } catch {
+      try { Reply $ctx 500 @{error=$_.Exception.Message} } catch {}
+      Write-Warning $_.Exception.Message
+    }
+  }
+} catch { Write-Host $_.Exception.Message -ForegroundColor Red; Read-Host 'Enter para cerrar' } finally {
+  if ($null -ne $process) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+  if ($listener.IsListening) { $listener.Stop() }
+  $listener.Close()
+}
+) { Reply $ctx 400 @{error='Solo se admiten enlaces públicos de series de Suikora'}; continue }
         $page = $uri.GetLeftPart([UriPartial]::Path).TrimEnd('/')
         if ($page -notmatch '/\d+$') { $page += '/1' }
         $response = Invoke-WebRequest -Uri $page -UseBasicParsing -TimeoutSec 25
