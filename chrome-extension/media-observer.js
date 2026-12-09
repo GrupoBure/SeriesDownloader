@@ -6,8 +6,8 @@ function inspect(url) {
   let u;try {u=new URL(url);} catch {return;}
   if (u.protocol!=="https:") return;
   const hls=u.pathname.toLowerCase().endsWith(".m3u8") && (u.hostname==="masdramas.com" || u.hostname.endsWith(".hotplot.vip"));
-  const mp4=u.hostname.endsWith(".tiktokcdn.com") && u.pathname.startsWith("/video/tos/");
-  if (!hls && !mp4) return;
+  // Los MP4 se capturan solo después de una respuesta HTTP 200/206 en background.js.
+  if (!hls) return;
   seen.add(url);
   chrome.runtime.sendMessage({type:"MEDIA_FOUND",url:u.href},()=>{void chrome.runtime.lastError;});
 }
