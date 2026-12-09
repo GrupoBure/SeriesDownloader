@@ -4,8 +4,10 @@ const seen = new Set();
 function inspect(url) {
   if (typeof url !== "string" || seen.has(url)) return;
   let u;try {u=new URL(url);} catch {return;}
-  if (u.protocol!=="https:" || !u.pathname.toLowerCase().endsWith(".m3u8")) return;
-  if (u.hostname!=="masdramas.com" && !u.hostname.endsWith(".hotplot.vip")) return;
+  if (u.protocol!=="https:") return;
+  const hls=u.pathname.toLowerCase().endsWith(".m3u8") && (u.hostname==="masdramas.com" || u.hostname.endsWith(".hotplot.vip"));
+  const mp4=u.hostname.endsWith(".tiktokcdn.com") && u.pathname.startsWith("/video/tos/");
+  if (!hls && !mp4) return;
   seen.add(url);
   chrome.runtime.sendMessage({type:"MEDIA_FOUND",url:u.href},()=>{void chrome.runtime.lastError;});
 }
