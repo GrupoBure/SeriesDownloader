@@ -5,10 +5,15 @@ const KEY = id => "episode_" + id;
 function report(tabId, payload) {chrome.tabs.sendMessage(tabId, payload, () => {void chrome.runtime.lastError;});}
 async function capture(tabId, url, via) {
   let parsed;try{parsed=new URL(url);}catch{return false;}
-  if(parsed.protocol!=="https:"||!parsed.pathname.toLowerCase().endsWith(".m3u8")||
-     !(parsed.hostname==="masdramas.com"||parsed.hostname.endsWith(".hotplot.vip")))return false;
+  if(parsed.protocol!=="https:")return false;
+  const hls=parsed.pathname.toLowerCase().endsWith(".m3u8")&&(parsed.hostname==="masdramas.com"||parsed.hostname.endsWith(".hotplot.vip"));
+  const mp4=parsed.hostname.endsWith(".tiktokcdn.com")&&parsed.pathname.startsWith("/video/tos/");
+  if(!hls&&!mp4)return false;
   const key=KEY(tabId),session=(await chrome.storage.session.get(key))[key];
   if(!session||session.captured||Date.now()-session.created>TTL_MS)return false;
+  const source=new URL(session.pageUrl);
+  if(mp4&&source.hostname!=="suikora.com")return false;
+  if(hls&&source.hostname==="suikora.com")return false;
   if(parsed.hostname==="masdramas.com"&&/\/s3hls\/[012]\.m3u8$/i.test(parsed.pathname))
     parsed.pathname=parsed.pathname.replace(/\/s3hls\/[012]\.m3u8$/i,"/s3hls/2.m3u8");
   if(parsed.hostname.endsWith(".hotplot.vip")&&!(session.metaDelivered&&session.catalogDelivered))
@@ -26,7 +31,7 @@ async function capture(tabId, url, via) {
 }
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if(message?.type==="MEDIA_FOUND"&&Number.isInteger(sender.tab?.id)&&
-      (sender.url?.startsWith("https://hotplot.ai/")||sender.url?.startsWith("https://masdramas.com/"))){
+      (sender.url?.startsWith("https://hotplot.ai/")||sender.url?.startsWith("https://masdramas.com/")||sender.url?.startsWith("https://suikora.com/"))){
     void capture(sender.tab.id,message.url,"reproductor").catch(e=>console.error("[Series Downloader] Error de observación",e));
     return;
   }
@@ -56,7 +61,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   }
   let page;
   try {page = new URL(message.url);} catch {respond({ok:false,error:"Enlace inválido"});return;}
-  if (page.protocol !== "https:" || !["masdramas.com","hotplot.ai"].includes(page.hostname)) {
+  if (page.protocol !== "https:" || !["masdramas.com","hotplot.ai","suikora.com"].includes(page.hostname)) {
     respond({ok:false,error:"Sitio no compatible"});return;
   }
   // Primero registrar la pestaña y después navegar: Chrome puede pedir el HLS
@@ -67,7 +72,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     }
     const id=tab.id;
     try {
-      await chrome.storage.session.set({[KEY(id)]:{sourceTabId:sender.tab.id,requestId:message.requestId,created:Date.now()}});
+      await chrome.storage.session.set({[KEY(id)]:{sourceTabId:sender.tab.id,requestId:message.requestId,created:Date.now(),pageUrl:page.href}});
       await chrome.alarms.create(KEY(id),{delayInMinutes:TTL_MS/60000});
       console.info("[Series Downloader] Detección iniciada", {tabId:id,site:page.hostname});
       await chrome.tabs.update(id,{url:page.href});
@@ -79,6 +84,11 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
   });
   return true;
 });
+chrome.webRequest.onCompleted.addListener(details => {
+  if(details.statusCode!==200&&details.statusCode!==206)return;
+  if(!Number.isInteger(details.tabId)||details.tabId<0||details.initiator!=="https://suikora.com")return;
+  void capture(details.tabId,details.url,"MP4 de Suikora").catch(e=>console.error("[Series Downloader] MP4",e));
+},{urls:["https://*.tiktokcdn.com/video/tos/*"],types:["media","xmlhttprequest"]});
 chrome.webRequest.onBeforeRequest.addListener(details => {
   void (async () => {
     let parsed;try {parsed=new URL(details.url);} catch {return;}
@@ -110,7 +120,7 @@ chrome.alarms.onAlarm.addListener(async alarm => {
   const session=(await chrome.storage.session.get(alarm.name))[alarm.name];
   if (!session) return;
   await chrome.storage.session.remove(alarm.name);
-  report(session.sourceTabId,{type:"FAILED",requestId:session.requestId,reason:session.captured?"El video se detectó, pero no se pudo leer el número de episodio. Indícalo manualmente.":"Pasaron dos minutos sin detectar la lista HLS. Comprueba que el video se reproduzca."});
+  report(session.sourceTabId,{type:"FAILED",requestId:session.requestId,reason:session.captured?"El video se detectó, pero no se pudo leer el número de episodio. Indícalo manualmente.":"Pasaron dos minutos sin detectar video. Pulsa Play en la pestaña del capítulo."});
 });
 chrome.tabs.onRemoved.addListener(async tabId => {
   const key=KEY(tabId);
